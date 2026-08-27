@@ -34,13 +34,23 @@
     }
   }
 
+  let scanTimeout = null;
+  function scheduleLinkScan() {
+    if (scanTimeout) return;
+    scanTimeout = setTimeout(() => {
+      scanTimeout = null;
+      const links = document.querySelectorAll('a[href]');
+      links.forEach(link => {
+        const href = link.getAttribute('href');
+        if (href && !href.startsWith('#') && !href.startsWith('javascript:')) {
+          scannedUrls.add(link.href);
+        }
+      });
+    }, 500);
+  }
+
   function scanLinksOnPage() {
-    const links = document.querySelectorAll('a[href]');
-    links.forEach(link => {
-      if (link.href && !link.href.startsWith('javascript:')) {
-        scannedUrls.add(link.href);
-      }
-    });
+    scheduleLinkScan();
     return scannedUrls.size;
   }
 
@@ -157,10 +167,8 @@
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (!chrome.runtime?.id) return;
       if (request.action === 'GET_LIVE_TAB_STATS') {
-        sendResponse({
-          linksScanned: scanLinksOnPage()
-        });
-        return true;
+        sendResponse({ linksScanned: scannedUrls.size || document.links.length || 0 });
+        return false;
       }
     });
   }
@@ -658,20 +666,42 @@
 
   // --- 4. Initialization & Event Observers ---
   let isInitialized = false;
+  let textScanTimeout = null;
+  function scheduleTextScan() {
+    if (textScanTimeout) return;
+    textScanTimeout = setTimeout(() => {
+      textScanTimeout = null;
+      scanPageTextThreats();
+    }, 500);
+  }
+
   function init() {
     if (isInitialized) return;
     if (!chrome.runtime?.id || !isShieldGloballyActive) return;
     isInitialized = true;
 
     injectShieldWidget();
-    scanLinksOnPage();
+    scheduleLinkScan();
     scanPageTextThreats();
 
     // 1. Observe DOM mutations for incoming chat messages (WhatsApp Web, Telegram, live chats)
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver((mutations) => {
       if (!chrome.runtime?.id || !isShieldGloballyActive) return;
-      scanLinksOnPage();
-      scanPageTextThreats();
+
+      // Ignore mutations originating from AegisHer UI elements
+      const isAegisMutation = mutations.every(mutation => {
+        const target = mutation.target;
+        if (!target) return true;
+        const targetId = target.id || '';
+        if (typeof targetId === 'string' && targetId.startsWith('aegis-')) return true;
+        if (target.closest && target.closest('[id*="aegis"]')) return true;
+        return false;
+      });
+
+      if (isAegisMutation) return;
+
+      scheduleLinkScan();
+      scheduleTextScan();
     });
     if (document.body) {
       observer.observe(document.body, { childList: true, subtree: true, characterData: true });
@@ -700,7 +730,7 @@
     }, true);
 
     window.addEventListener('load', () => {
-      scanLinksOnPage();
+      scheduleLinkScan();
       setTimeout(scanPageTextThreats, 800);
     });
   }
