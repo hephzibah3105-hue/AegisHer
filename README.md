@@ -98,15 +98,6 @@ AegisHer/
     └── jspdf.umd.min.js       # Client-side legal document generation library
 ```
 
----
-
-## 🚀 Installation & Setup Guide
-
-### Step 1: Clone the Repository
-```bash
-git clone [https://github.com/hephzibah3105-hue/AegisHer.git](https://github.com/hephzibah3105-hue/AegisHer.git)
-cd AegisHer
-```
 
 ## 🧪 Comprehensive Feature Walkthrough & Verification
 
