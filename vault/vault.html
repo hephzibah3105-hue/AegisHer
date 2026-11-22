@@ -92,6 +92,7 @@
       display: flex;
       gap: 12px;
       align-items: center;
+      flex-wrap: wrap;
     }
 
     .btn {
@@ -116,6 +117,15 @@
     .btn-export:hover {
       background: linear-gradient(135deg, #059669, #047857);
       transform: translateY(-1px);
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      background: linear-gradient(135deg, #0369a1, #1d4ed8);
     }
 
     .btn-secondary {
@@ -144,6 +154,7 @@
       display: flex;
       gap: 16px;
       margin-bottom: 24px;
+      flex-wrap: wrap;
     }
 
     .summary-chip {
@@ -332,37 +343,44 @@
         <div class="vault-icon">🔐</div>
         <div class="title-text">
           <h1>AegisHer Evidence Vault</h1>
-          <p>Tamper-Evident Cyber Harassment & Threat Evidence Storage</p>
+          <p>Tamper-Evident Cyber Harassment & Threat Evidence Storage (100% Offline)</p>
         </div>
       </div>
       <div class="header-actions">
         <button id="add-demo-btn" class="btn btn-secondary">＋ Add Demo Incident</button>
-        <button id="export-txt-btn" class="btn btn-primary">📄 Export TXT Report</button>
-        <button id="export-pdf-btn" class="btn btn-primary"
-          style="background: linear-gradient(135deg, #0284c7, #2563eb);">📑 Export PDF Report</button>
+        <button id="export-txt-btn" class="btn btn-primary">📄 Export TXT Dossier</button>
+        <button id="export-pdf-btn" class="btn btn-primary">📑 Export PDF Dossier</button>
         <button id="clear-vault-btn" class="btn btn-danger">🗑️ Clear Vault</button>
-      </div>
-
-      <!-- Summary chip bar -->
-      <div class="vault-summary">
-        <div class="summary-chip">
-          <span>Total Incidents Vaulted:</span>
-          <strong id="total-count">0</strong>
-        </div>
-        <div class="summary-chip">
-          <span>Status:</span>
-          <strong style="color: #10b981;">Encrypted Local Storage Active</strong>
-        </div>
-      </div>
-
-      <!-- Incident Cards List -->
-      <div class="incident-list" id="incident-list">
-        <!-- Injected via vault.js -->
       </div>
     </div>
 
-    <script src="jspdf.umd.min.js"></script>
-    <script src="vault.js"></script>
+    <!-- Summary chip bar -->
+    <div class="vault-summary">
+      <div class="summary-chip">
+        <span>Total Incidents Vaulted:</span>
+        <strong id="total-count">0</strong>
+      </div>
+      <div class="summary-chip">
+        <span>Storage Engine:</span>
+        <strong style="color: #10b981;" id="storage-status-text">Local IndexedDB Storage Active</strong>
+      </div>
+      <div class="summary-chip">
+        <span>Export Privacy:</span>
+        <strong style="color: #38bdf8;" id="export-privacy-text">PII Redaction Enabled</strong>
+      </div>
+    </div>
+
+    <!-- Incident Cards List -->
+    <div class="incident-list" id="incident-list">
+      <!-- Injected safely via vault.js -->
+    </div>
+  </div>
+
+  <script src="../privacy/privacy-settings.js"></script>
+  <script src="../privacy/data-sanitizer.js"></script>
+  <script src="../privacy/storage-manager.js"></script>
+  <script src="jspdf.umd.min.js"></script>
+  <script src="vault.js"></script>
 </body>
 
 </html>
