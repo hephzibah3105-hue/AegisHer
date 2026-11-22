@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "AegisHer — AI Cybersecurity Guardian",
   "version": "1.0.0",
-  "description": "Proactive AI cybersecurity shield for women.",
+  "description": "Proactive AI cybersecurity shield for women with offline-first local NLP and evidence vaulting.",
   "permissions": [
     "storage",
     "unlimitedStorage",
@@ -10,10 +10,10 @@
     "tabs",
     "scripting"
   ],
-  "host_permissions": [
-    "<all_urls>",
+  "optional_host_permissions": [
     "https://api.pwnedpasswords.com/*",
-    "http://localhost:5000/*"
+    "https://haveibeenpwned.com/*",
+    "https://www.cisa.gov/*"
   ],
   "action": {
     "default_popup": "popup/popup.html"
@@ -36,6 +36,9 @@
         "https://*/*"
       ],
       "js": [
+        "privacy/privacy-settings.js",
+        "privacy/local-analyzer.js",
+        "privacy/data-sanitizer.js",
         "content.js"
       ],
       "css": [
@@ -60,7 +63,12 @@
   "web_accessible_resources": [
     {
       "resources": [
-        "threat_model.json"
+        "threat_model.json",
+        "privacy/local-analyzer.js",
+        "privacy/data-sanitizer.js",
+        "privacy/storage-manager.js",
+        "privacy/privacy-settings.js",
+        "privacy/privacy-engine.js"
       ],
       "matches": [
         "<all_urls>"

@@ -1,4 +1,5 @@
 // AegisHer Content Script (Core Protection Suite)
+// Hardened with Local Analyzer, Privacy Gating & Safe DOM APIs
 
 (function () {
   'use strict';
@@ -8,10 +9,9 @@
   // Cache for URL link evaluation results
   const linkRiskCache = new Map();
   const scannedUrls = new Set();
-  let lastVaultTime = 0;
   let currentDetectedThreatCount = 0;
-  let isPageIsolated = false;
   let isShieldGloballyActive = true;
+  let isLocalAIActive = true;
   let hasVaultedThisSession = false;
 
   const WHITELISTED_DOMAINS = [
@@ -54,12 +54,27 @@
     return scannedUrls.size;
   }
 
+  // Safe text escaping helper for DOM rendering
+  function escapeText(str) {
+    if (!str) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#039;');
+  }
+
   // Initialize from chrome.storage.local BEFORE injecting UI or running scanners
   try {
     if (chrome.runtime?.id) {
-      chrome.storage.local.get({ aegis_shield_active: true }, (res) => {
+      chrome.storage.local.get({ aegis_shield_active: true, aegis_privacy_settings: null }, (res) => {
         if (!chrome.runtime?.id) return;
-        isShieldGloballyActive = res.aegis_shield_active;
+        isShieldGloballyActive = res.aegis_shield_active !== false;
+
+        const privacy = res.aegis_privacy_settings || {};
+        isLocalAIActive = privacy.localActive !== false;
+
         if (!isShieldGloballyActive) {
           removeShieldWidgetAndAlerts();
         } else {
@@ -80,7 +95,11 @@
         if (!isShieldGloballyActive) {
           removeShieldWidgetAndAlerts();
         } else {
-          location.reload(); // Refresh to reactivate observers cleanly
+          location.reload();
+        }
+      } else if (message.action === 'PRIVACY_SETTINGS_CHANGED') {
+        if (message.settings) {
+          isLocalAIActive = message.settings.localActive !== false;
         }
       } else if (message.action === 'SHOW_HONEYPOT_BETA_BANNER') {
         showHoneypotBetaBanner();
@@ -101,68 +120,14 @@
     badges.forEach(b => b.remove());
   }
 
-  // Asynchronously load the Bayesian threat classifier model
-  let localModel = null;
-  try {
-    if (chrome.runtime?.id) {
-      const modelUrl = chrome.runtime.getURL('threat_model.json');
-      fetch(modelUrl)
-        .then(r => r.json())
-        .then(data => {
-          localModel = data;
-          console.log('[AegisHer] Bayesian Threat Model loaded successfully.');
-        })
-        .catch(err => console.error('[AegisHer] Failed to load threat model:', err));
-    }
-  } catch (e) {
-    console.warn('[AegisHer] Extension context invalidated during model fetch:', e);
-  }
-
-  // Helper to tokenize text matching train_model.py tokenization
-  function tokenizeText(text) {
-    if (!text) return [];
-    return text.toLowerCase().match(/\b\w+\b/g) || [];
-  }
-
-  // Naive Bayes prediction logic with confidence margin check
-  function predictNaiveBayes(tokens) {
-    if (!localModel || !localModel.classes || !localModel.priors || !localModel.likelihoods) {
-      return null;
-    }
-    if (!tokens || tokens.length === 0) {
-      return { bestClass: 'SAFE', maxScore: 0, scoresByClass: {}, threatMargin: 0 };
-    }
-
-    let bestClass = 'SAFE';
-    let maxScore = -Infinity;
-    const scoresByClass = {};
-
-    localModel.classes.forEach(cls => {
-      let score = localModel.priors[cls] || 0;
-      tokens.forEach(token => {
-        if (localModel.likelihoods[cls] && localModel.likelihoods[cls][token] !== undefined) {
-          score += localModel.likelihoods[cls][token];
-        }
-      });
-      scoresByClass[cls] = score;
-      if (score > maxScore) {
-        maxScore = score;
-        bestClass = cls;
-      }
+  // Ensure LocalAnalyzer is initialized
+  if (typeof LocalAnalyzer !== 'undefined' && LocalAnalyzer.loadThreatModel) {
+    LocalAnalyzer.loadThreatModel().catch(err => {
+      console.warn('[AegisHer] Threat model load failure in content script:', err);
     });
-
-    const safeScore = scoresByClass['SAFE'] !== undefined ? scoresByClass['SAFE'] : -Infinity;
-    const threatMargin = maxScore - safeScore;
-
-    // Require positive log-likelihood margin over SAFE to classify as threat
-    if (bestClass !== 'SAFE' && threatMargin < 0.5) {
-      bestClass = 'SAFE';
-    }
-
-    return { bestClass, maxScore, scoresByClass, threatMargin };
   }
 
-  // Listen for Live Tab Metric requests from the popup
+  // Listen for Live Tab Metric requests from popup
   if (chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (!chrome.runtime?.id) return;
@@ -173,7 +138,7 @@
     });
   }
 
-  // --- Draggable Handler for Shield Widget ---
+  // Draggable Handler for Shield Widget
   function enableWidgetDragging(widget) {
     let isDragging = false;
     let startX, startY;
@@ -228,7 +193,7 @@
     });
   }
 
-  // --- 1. Floating Translucent Shield Indicator & Toggle Controller ---
+  // Floating Shield Indicator
   function injectShieldWidget() {
     if (!chrome.runtime?.id || !isShieldGloballyActive) return;
     if (document.getElementById('aegis-shield-widget')) return;
@@ -237,20 +202,18 @@
     shield.id = 'aegis-shield-widget';
     shield.title = 'AegisHer Real-Time AI Security Shield Active';
 
-    shield.innerHTML = `
-      <span class="aegis-dot"></span>
-      <span class="aegis-text">🛡️ AegisHer AI Shield — ON</span>
-    `;
+    const dot = document.createElement('span');
+    dot.className = 'aegis-dot';
+
+    const textSpan = document.createElement('span');
+    textSpan.className = 'aegis-text';
+    textSpan.textContent = '🛡️ AegisHer AI Shield — ON';
+
+    shield.appendChild(dot);
+    shield.appendChild(textSpan);
 
     document.body.appendChild(shield);
     enableWidgetDragging(shield);
-  }
-
-  function removeShieldWidget() {
-    const existing = document.getElementById('aegis-shield-widget');
-    if (existing) {
-      existing.remove();
-    }
   }
 
   function updateShieldState(alertMode, message) {
@@ -259,7 +222,6 @@
     if (!shield) return;
 
     const textSpan = shield.querySelector('.aegis-text');
-
     if (alertMode) {
       shield.classList.add('aegis-alert-state');
       if (textSpan) textSpan.textContent = message || '🚨 AegisHer — THREAT DETECTED';
@@ -269,7 +231,6 @@
     }
   }
 
-  // --- 2. Link Hover & Click Listener (Heuristic Risk Interceptor) ---
   function getAnchorElement(target) {
     let current = target;
     while (current && current !== document) {
@@ -281,9 +242,9 @@
     return null;
   }
 
-  // Hover listener for link pre-scoring
+  // Link Hover Listener
   document.addEventListener('mouseover', (e) => {
-    if (!chrome.runtime?.id || !isShieldGloballyActive) return;
+    if (!chrome.runtime?.id || !isShieldGloballyActive || !isLocalAIActive) return;
     const anchor = getAnchorElement(e.target);
     if (!anchor || !anchor.href) return;
 
@@ -301,57 +262,55 @@
       const cached = linkRiskCache.get(url);
       if (cached) applyRiskStyle(cached.score);
     } else {
-      try {
-        chrome.runtime.sendMessage({ action: 'ANALYZE_LINK', url: url }, (response) => {
-          if (chrome.runtime.lastError) return;
-          if (response) {
+      // Local URL heuristic scoring directly in content script or background
+      if (typeof LocalAnalyzer !== 'undefined' && LocalAnalyzer.calculateUrlRiskScore) {
+        const result = LocalAnalyzer.calculateUrlRiskScore(url);
+        linkRiskCache.set(url, result);
+        applyRiskStyle(result.score);
+      } else {
+        try {
+          chrome.runtime.sendMessage({ action: 'ANALYZE_LINK', url: url }, (response) => {
+            if (chrome.runtime.lastError || !response) return;
             linkRiskCache.set(url, response);
             applyRiskStyle(response.score);
-          }
-        });
-      } catch (err) {
-        // Extension context invalidated
+          });
+        } catch (err) { }
       }
     }
   }, true);
 
-  // Click listener for high-risk navigation interception
+  // Link Click Interceptor
   document.addEventListener('click', (e) => {
-    if (!chrome.runtime?.id || !isShieldGloballyActive) return;
+    if (!chrome.runtime?.id || !isShieldGloballyActive || !isLocalAIActive) return;
     const anchor = getAnchorElement(e.target);
     if (!anchor || !anchor.href) return;
 
     const url = anchor.href;
     if (url.startsWith('javascript:') || url.startsWith('#')) return;
 
-    const cachedRisk = linkRiskCache.get(url);
-
-    if (cachedRisk && cachedRisk.score >= 60) {
-      e.preventDefault();
-      e.stopPropagation();
-      if (cachedRisk.score >= 80) {
-        currentDetectedThreatCount += 1;
-      }
-      showRiskWarningModal(url, cachedRisk.score, cachedRisk.riskLevel, cachedRisk.factors);
-      return;
-    }
-
-    try {
-      chrome.runtime.sendMessage({ action: 'ANALYZE_LINK', url: url }, (response) => {
-        if (chrome.runtime.lastError || !response) return;
-        linkRiskCache.set(url, response);
-        if (response.score >= 60) {
-          if (response.score >= 80) {
-            currentDetectedThreatCount += 1;
-          }
-          showRiskWarningModal(url, response.score, response.riskLevel, response.factors);
+    const checkAndIntercept = (risk) => {
+      if (risk && risk.score >= 60) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (risk.score >= 80) {
+          currentDetectedThreatCount += 1;
         }
-      });
-    } catch (err) {
-      // Extension context invalidated
+        showRiskWarningModal(url, risk.score, risk.riskLevel, risk.factors);
+        return true;
+      }
+      return false;
+    };
+
+    if (linkRiskCache.has(url)) {
+      if (checkAndIntercept(linkRiskCache.get(url))) return;
+    } else if (typeof LocalAnalyzer !== 'undefined' && LocalAnalyzer.calculateUrlRiskScore) {
+      const risk = LocalAnalyzer.calculateUrlRiskScore(url);
+      linkRiskCache.set(url, risk);
+      if (checkAndIntercept(risk)) return;
     }
   }, true);
 
+  // Hardened Safe DOM Risk Warning Modal (Prevents XSS)
   function showRiskWarningModal(url, score, riskLevel, factors) {
     if (!chrome.runtime?.id || !isShieldGloballyActive) return;
     if (document.getElementById('aegis-risk-modal-overlay')) return;
@@ -359,103 +318,111 @@
     const overlay = document.createElement('div');
     overlay.id = 'aegis-risk-modal-overlay';
 
-    const factorsHTML = (factors && factors.length > 0)
-      ? `<ul>${factors.map(f => `<li>${f}</li>`).join('')}</ul>`
-      : '<p>Suspicious URL structures detected.</p>';
+    const modal = document.createElement('div');
+    modal.id = 'aegis-risk-modal';
 
-    overlay.innerHTML = `
-      <div id="aegis-risk-modal">
-        <div class="aegis-modal-header">
-          <span class="aegis-modal-icon">⚠️</span>
-          <div>
-            <h3 class="aegis-modal-title">High Risk Link Detected</h3>
-            <span style="font-size: 12px; color: #94a3b8;">AegisHer AI Threat Interceptor</span>
-          </div>
-        </div>
-        <div class="aegis-modal-url">${url}</div>
-        <div class="aegis-score-box">
-          <span style="font-size: 13px; font-weight: 600;">Calculated Threat Score</span>
-          <span style="font-size: 16px; font-weight: 800; color: #ef4444;">${score} / 100 (${riskLevel})</span>
-        </div>
-        <div class="aegis-score-bar-bg">
-          <div class="aegis-score-bar-fill" style="width: ${score}%;"></div>
-        </div>
-        <div class="aegis-factors-list">
-          <strong>Risk Indicators Detected:</strong>
-          ${factorsHTML}
-        </div>
-        <div class="aegis-modal-actions">
-          <button class="aegis-btn aegis-btn-proceed" id="aegis-proceed-btn">Proceed Anyway</button>
-          <button class="aegis-btn aegis-btn-cancel" id="aegis-cancel-btn">Cancel (Stay Safe)</button>
-        </div>
-      </div>
-    `;
+    // Header
+    const header = document.createElement('div');
+    header.className = 'aegis-modal-header';
 
-    document.body.appendChild(overlay);
+    const icon = document.createElement('span');
+    icon.className = 'aegis-modal-icon';
+    icon.textContent = '⚠️';
 
-    document.getElementById('aegis-cancel-btn').addEventListener('click', () => {
-      overlay.remove();
-    });
+    const headerText = document.createElement('div');
+    const title = document.createElement('h3');
+    title.className = 'aegis-modal-title';
+    title.textContent = 'High Risk Link Detected';
 
-    document.getElementById('aegis-proceed-btn').addEventListener('click', () => {
+    const sub = document.createElement('span');
+    sub.style.cssText = 'font-size: 12px; color: #94a3b8;';
+    sub.textContent = 'AegisHer Local Threat Interceptor';
+
+    headerText.appendChild(title);
+    headerText.appendChild(sub);
+    header.appendChild(icon);
+    header.appendChild(headerText);
+    modal.appendChild(header);
+
+    // URL container (safe textContent)
+    const urlDiv = document.createElement('div');
+    urlDiv.className = 'aegis-modal-url';
+    urlDiv.textContent = url;
+    modal.appendChild(urlDiv);
+
+    // Score box
+    const scoreBox = document.createElement('div');
+    scoreBox.className = 'aegis-score-box';
+
+    const scoreLabel = document.createElement('span');
+    scoreLabel.style.cssText = 'font-size: 13px; font-weight: 600;';
+    scoreLabel.textContent = 'Calculated Threat Score';
+
+    const scoreVal = document.createElement('span');
+    scoreVal.style.cssText = 'font-size: 16px; font-weight: 800; color: #ef4444;';
+    scoreVal.textContent = `${score} / 100 (${riskLevel})`;
+
+    scoreBox.appendChild(scoreLabel);
+    scoreBox.appendChild(scoreVal);
+    modal.appendChild(scoreBox);
+
+    // Score bar
+    const barBg = document.createElement('div');
+    barBg.className = 'aegis-score-bar-bg';
+    const barFill = document.createElement('div');
+    barFill.className = 'aegis-score-bar-fill';
+    barFill.style.width = `${Math.min(100, Math.max(0, score))}%`;
+    barBg.appendChild(barFill);
+    modal.appendChild(barBg);
+
+    // Factors list
+    const factorsDiv = document.createElement('div');
+    factorsDiv.className = 'aegis-factors-list';
+    const factorsTitle = document.createElement('strong');
+    factorsTitle.textContent = 'Risk Indicators Detected:';
+    factorsDiv.appendChild(factorsTitle);
+
+    if (factors && factors.length > 0) {
+      const ul = document.createElement('ul');
+      factors.forEach(f => {
+        const li = document.createElement('li');
+        li.textContent = f;
+        ul.appendChild(li);
+      });
+      factorsDiv.appendChild(ul);
+    } else {
+      const p = document.createElement('p');
+      p.textContent = 'Suspicious URL structures detected.';
+      factorsDiv.appendChild(p);
+    }
+    modal.appendChild(factorsDiv);
+
+    // Actions
+    const actions = document.createElement('div');
+    actions.className = 'aegis-modal-actions';
+
+    const proceedBtn = document.createElement('button');
+    proceedBtn.className = 'aegis-btn aegis-btn-proceed';
+    proceedBtn.textContent = 'Proceed Anyway';
+    proceedBtn.addEventListener('click', () => {
       overlay.remove();
       window.location.href = url;
     });
-  }
 
-  // --- 3. Contextual Threat Patterns (Require Full Phrase Meaning with strict word boundaries) ---
-  const THREAT_PATTERNS = [
-    {
-      category: 'SEXTORTION_BLACKMAIL',
-      weight: 95,
-      regex: /\b(send|give|upload)\b\s+.*\b(nudes|nude|private\s+photos|explicit\s+pictures|intimate\s+videos|naked\s+pics)\b.*\b(or|else|will|expose|leak|publish|share)\b/i
-    },
-    {
-      category: 'SEXTORTION_BLACKMAIL',
-      weight: 95,
-      regex: /\b(leak|publish|upload|spread|share|post)\b\s+.*\b(photos|videos|pictures|nudes|recordings|tape|webcam|private\s+content)\b\s+.*\b(or|unless|pay|money|bitcoin|btc)\b/i
-    },
-    {
-      category: 'SEXTORTION_BLACKMAIL',
-      weight: 95,
-      regex: /\b(recorded|captured|hacked|taped)\b\s+.*\b(webcam|screen|camera|private\s+moments)\b.*\b(send|pay|leak|expose)\b/i
-    },
-    {
-      category: 'VIOLENT_THREAT',
-      weight: 95,
-      regex: /\bi\s+(will|am\s+going\s+to)\s+(kill|murder|hunt\s+down|shoot|stab|choke|beat\s+up|harm)\s+you\b/i
-    },
-    {
-      category: 'VIOLENT_THREAT',
-      weight: 90,
-      regex: /\byou\s+deserve\s+to\s+die\b|\bburn\s+in\s+hell\b|\bend\s+your\s+life\b/i
-    },
-    {
-      category: 'CYBERSTALKING_DOXXING',
-      weight: 90,
-      regex: /\bi\s+know\s+where\s+you\s+(live|stay|sleep|work|study)\b|\bwatching\s+your\s+house\b|\bstalking\s+you\b/i
-    },
-    {
-      category: 'CYBERSTALKING_DOXXING',
-      weight: 90,
-      regex: /\b(tracking|monitoring)\s+your\s+(gps|real-time\s+location|ip|device|phone)\b|\bposting\s+your\s+(home\s+address|phone\s+number|ssn)\b/i
-    },
-    {
-      category: 'GENDER_BASED_HARASSMENT',
-      weight: 90,
-      regex: /\bworthless\s+because\s+you\s+are\s+a\s+woman\b|\b(slut|whore|bitch)\s+(deserves|needs\s+to\s+be|should\s+be)\b|\bwomen\s+should\s+know\s+their\s+place\b/i
-    },
-    {
-      category: 'COERCION_MANIPULATION',
-      weight: 85,
-      regex: /\bdo\s+(what\s+i\s+say|as\s+you\s+are\s+told)\s+or\s+(else|face\s+the\s+consequences)\b|\bno\s+one\s+will\s+believe\s+you\b|\bif\s+you\s+tell\s+anyone\s+i\s+will\b/i
-    },
-    {
-      category: 'PHISHING_FRAUD',
-      weight: 90,
-      regex: /\b(give|share|send|provide)\s+(your\s+)?(otp|verification\s+code|one-time\s+password|2fa\s+code)\s+(immediately|now|to\s+unlock)\b|\baccount\s+(has\s+been\s+suspended|will\s+be\s+terminated).*(click\s+here|verify\s+now)\b/i
-    }
-  ];
+    const cancelBtn = document.createElement('button');
+    cancelBtn.className = 'aegis-btn aegis-btn-cancel';
+    cancelBtn.textContent = 'Cancel (Stay Safe)';
+    cancelBtn.addEventListener('click', () => {
+      overlay.remove();
+    });
+
+    actions.appendChild(proceedBtn);
+    actions.appendChild(cancelBtn);
+    modal.appendChild(actions);
+
+    overlay.appendChild(modal);
+    document.body.appendChild(overlay);
+  }
 
   function isIgnoredUIContent(text) {
     if (!text) return true;
@@ -466,7 +433,6 @@
     return false;
   }
 
-  // Extracts candidate user content blocks from the page instead of dumping whole body innerText
   function getCandidateTextBlocks(customText) {
     const blocks = [];
     if (customText && typeof customText === 'string' && customText.trim().length >= 8) {
@@ -477,7 +443,6 @@
 
     if (!document.body) return blocks;
 
-    // Selector targeting user-visible content blocks (messages, posts, comments, text inputs, paragraphs)
     const selectors = [
       '[class*="message"]', '[class*="comment"]', '[class*="post"]', '[class*="chat"]',
       'p', 'article', 'section', 'li', 'textarea', 'input[type="text"]', '[contenteditable="true"]'
@@ -487,7 +452,6 @@
     const seen = new Set();
 
     elements.forEach(el => {
-      // Ignore UI containers, headers, navs, footers, scripts, and Aegis extension widgets
       if (el.closest('header, nav, footer, script, style, svg, button, [id*="aegis"]')) return;
 
       const txt = (el.value || el.innerText || el.textContent || '').trim();
@@ -501,90 +465,44 @@
   }
 
   function scanPageTextThreats(customText) {
-    if (!chrome.runtime?.id || !isShieldGloballyActive) return;
+    if (!chrome.runtime?.id || !isShieldGloballyActive || !isLocalAIActive) return;
 
-    // 1. Whitelist Check for Clean Developer & Trusted Sites
     if (isCurrentSiteWhitelisted()) {
-      if (typeof updateShieldState === 'function') {
-        updateShieldState(false);
-      }
+      if (typeof updateShieldState === 'function') updateShieldState(false);
       return;
     }
 
     const blocks = getCandidateTextBlocks(customText);
     if (!blocks || blocks.length === 0) {
-      if (typeof updateShieldState === 'function') {
-        updateShieldState(false);
-      }
+      if (typeof updateShieldState === 'function') updateShieldState(false);
       return;
     }
 
     let detectedThreat = null;
 
     for (const blockText of blocks) {
-      let score = 0;
-      let category = 'SAFE';
-      let matchInfo = [];
-
-      // 1. Contextual regex check on individual block with strict word boundaries
-      for (const pattern of THREAT_PATTERNS) {
-        const match = blockText.match(pattern.regex);
-        if (match) {
-          score = pattern.weight;
-          category = pattern.category;
-          matchInfo.push(match[0]);
+      // Use LocalAnalyzer module
+      if (typeof LocalAnalyzer !== 'undefined' && LocalAnalyzer.analyzeTextLocally) {
+        const result = LocalAnalyzer.analyzeTextLocally(blockText);
+        if (result && result.score >= 80 && result.category !== 'SAFE') {
+          detectedThreat = result;
           break;
         }
       }
-
-      // 2. Bayesian ML Model fallback on individual block (requiring high score and non-UI tokens)
-      if (score < 80 && localModel) {
-        const tokens = tokenizeText(blockText);
-        const filteredTokens = tokens.filter(t => !IGNORED_UI_WORDS.has(t));
-        const prediction = predictNaiveBayes(filteredTokens);
-
-        if (prediction && prediction.bestClass !== 'SAFE' && prediction.threatMargin >= 1.5) {
-          category = prediction.bestClass;
-          const modelWeight = localModel.threatWeights ? (localModel.threatWeights[category] || 85) : 85;
-          if (modelWeight >= 80) {
-            score = modelWeight;
-            matchInfo.push(`Bayesian Context Match: ${category}`);
-          }
-        }
-      }
-
-      if (score >= 80 && category !== 'SAFE') {
-        detectedThreat = {
-          score,
-          category,
-          matches: matchInfo,
-          snippet: blockText.substring(0, 200)
-        };
-        break; // Found genuine high-severity threat block
-      }
     }
 
-    // 3. If no high-risk pattern matched (threatScore < 80)
     if (!detectedThreat || detectedThreat.score < 80) {
-      if (typeof updateShieldState === 'function') {
-        updateShieldState(false); // keep shield badge in standard ON status
-      }
+      if (typeof updateShieldState === 'function') updateShieldState(false);
       return;
     }
 
-    // 4. High-Severity Threat Confirmed (threatScore >= 80)
     const totalScore = detectedThreat.score;
     const primaryCategory = detectedThreat.category;
     const snippet = detectedThreat.snippet;
 
     if (totalScore >= 80 && !hasVaultedThisSession) {
-      if (typeof showToastAlert === 'function') {
-        showToastAlert('🚨 AegisHer Shield: ' + primaryCategory.replace(/_/g, ' ') + ' (' + totalScore + '/100) — Evidence Vaulted');
-      }
-
-      if (typeof updateShieldState === 'function') {
-        updateShieldState(true, '🚨 AegisHer — THREAT VAULTED (' + totalScore + '/100)');
-      }
+      showToastAlert('🚨 AegisHer Shield: ' + primaryCategory.replace(/_/g, ' ') + ' (' + totalScore + '/100) — Evidence Vaulted');
+      updateShieldState(true, '🚨 AegisHer — THREAT VAULTED (' + totalScore + '/100)');
 
       try {
         chrome.runtime.sendMessage({
@@ -597,7 +515,7 @@
           title: document.title || 'Security Incident'
         });
       } catch (e) {
-        console.warn('[AegisHer] Extension context invalidated during threat message:', e);
+        console.warn('[AegisHer] Threat alert delivery notice:', e);
       }
 
       hasVaultedThisSession = true;
@@ -605,19 +523,30 @@
     }
   }
 
+  // Safe DOM Toast Alert (Prevents XSS)
   function showToastAlert(message) {
     if (!chrome.runtime?.id || !isShieldGloballyActive) return;
     if (document.getElementById('aegis-toast-alert')) return;
 
     const toast = document.createElement('div');
     toast.id = 'aegis-toast-alert';
-    toast.innerHTML = `
-      <span style="font-size: 18px;">🛡️</span>
-      <div>
-        <strong>AegisHer Real-Time Alert</strong>
-        <div style="font-size: 12px; color: #cbd5e1; margin-top: 2px;">${message}</div>
-      </div>
-    `;
+
+    const icon = document.createElement('span');
+    icon.style.fontSize = '18px';
+    icon.textContent = '🛡️';
+
+    const body = document.createElement('div');
+    const strong = document.createElement('strong');
+    strong.textContent = 'AegisHer Real-Time Alert';
+
+    const desc = document.createElement('div');
+    desc.style.cssText = 'font-size: 12px; color: #cbd5e1; margin-top: 2px;';
+    desc.textContent = message;
+
+    body.appendChild(strong);
+    body.appendChild(desc);
+    toast.appendChild(icon);
+    toast.appendChild(body);
 
     document.body.appendChild(toast);
     setTimeout(() => {
@@ -648,15 +577,24 @@
       display: flex;
       align-items: center;
       gap: 10px;
-      transition: all 0.3s ease;
     `;
-    toast.innerHTML = `
-      <span style="font-size: 16px;">🛡️</span>
-      <div>
-        <strong>AegisHer Honeypot AI (Beta)</strong>
-        <div style="font-size: 11px; color: #93c5fd; margin-top: 2px;">Masking active credentials and preserving forensic metadata.</div>
-      </div>
-    `;
+
+    const icon = document.createElement('span');
+    icon.style.fontSize = '16px';
+    icon.textContent = '🛡️';
+
+    const body = document.createElement('div');
+    const title = document.createElement('strong');
+    title.textContent = 'AegisHer Honeypot AI (Beta)';
+
+    const text = document.createElement('div');
+    text.style.cssText = 'font-size: 11px; color: #93c5fd; margin-top: 2px;';
+    text.textContent = 'Masking active credentials and preserving forensic metadata.';
+
+    body.appendChild(title);
+    body.appendChild(text);
+    toast.appendChild(icon);
+    toast.appendChild(body);
 
     document.body.appendChild(toast);
     setTimeout(() => {
@@ -664,7 +602,6 @@
     }, 4500);
   }
 
-  // --- 4. Initialization & Event Observers ---
   let isInitialized = false;
   let textScanTimeout = null;
   function scheduleTextScan() {
@@ -684,11 +621,10 @@
     scheduleLinkScan();
     scanPageTextThreats();
 
-    // 1. Observe DOM mutations for incoming chat messages (WhatsApp Web, Telegram, live chats)
+    // Observe DOM mutations for incoming chat messages
+    // Ignore mutations originating from AegisHer UI elements
     const observer = new MutationObserver((mutations) => {
       if (!chrome.runtime?.id || !isShieldGloballyActive) return;
-
-      // Ignore mutations originating from AegisHer UI elements
       const isAegisMutation = mutations.every(mutation => {
         const target = mutation.target;
         if (!target) return true;
@@ -703,11 +639,12 @@
       scheduleLinkScan();
       scheduleTextScan();
     });
+
     if (document.body) {
       observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     }
 
-    // 2. Real-time typing scanner (WhatsApp Web, textareas, inputs, contenteditable)
+    // Typing scanner
     let typingTimer = null;
     document.addEventListener('input', (e) => {
       if (!chrome.runtime?.id || !isShieldGloballyActive) return;
@@ -725,7 +662,7 @@
           if (typedText.trim().length >= 8) {
             scanPageTextThreats(typedText);
           }
-        }, 350); // Scans 350ms after user pauses typing
+        }, 350);
       }
     }, true);
 
@@ -743,7 +680,5 @@
     if (chrome.runtime?.id && isShieldGloballyActive) init();
   }
 
-  // Expose test helper on window for manual testing if needed
   window.__AegisHerTestScan = scanPageTextThreats;
-
 })();

@@ -8,14 +8,36 @@ document.addEventListener('DOMContentLoaded', async () => {
   const openDashboardBtn = document.getElementById('open-dashboard-btn');
   const manualCaptureBtn = document.getElementById('manual-capture-btn');
 
-  // 1. Load toggle state and total vaulted evidence count
-  chrome.storage.local.get({ aegis_shield_active: true, aegis_vault: [], aegis_evidence_vault: [] }, (res) => {
+  // 1. Load toggle state, total vaulted evidence count, and privacy mode
+  chrome.storage.local.get({
+    aegis_shield_active: true,
+    aegis_vault: [],
+    aegis_evidence_vault: [],
+    aegis_privacy_settings: null
+  }, (res) => {
     const isActive = res.aegis_shield_active !== false;
     if (shieldToggle) shieldToggle.checked = isActive;
     updateStatusText(isActive);
 
     const vaultList = res.aegis_vault || res.aegis_evidence_vault || [];
     if (statVaulted) statVaulted.textContent = vaultList.length;
+
+    const privacyStatusEl = document.getElementById('popup-privacy-status-text');
+    if (privacyStatusEl) {
+      const p = res.aegis_privacy_settings || {};
+      const isLocal = p.localActive !== false;
+      const isIntel = p.externalIntelActive === true;
+      if (!isLocal) {
+        privacyStatusEl.textContent = 'Local AI: OFF';
+        privacyStatusEl.style.color = '#ef4444';
+      } else if (isIntel) {
+        privacyStatusEl.textContent = 'Local + Intel ON';
+        privacyStatusEl.style.color = '#38bdf8';
+      } else {
+        privacyStatusEl.textContent = '100% Local (Private)';
+        privacyStatusEl.style.color = '#34d399';
+      }
+    }
   });
 
   // Manual Capture Button Handler

@@ -1,226 +1,148 @@
 // AegisHer Background Service Worker (Manifest V3)
+// 100% Offline-First Architecture & Privacy Shield
 
-console.log('AegisHer Service Worker active.');
+importScripts(
+  'privacy/privacy-settings.js',
+  'privacy/data-sanitizer.js',
+  'privacy/storage-manager.js',
+  'privacy/local-analyzer.js',
+  'privacy/privacy-engine.js'
+);
 
-// Handle extension installation
-chrome.runtime.onInstalled.addListener(() => {
-  console.log('AegisHer AI Protection installed.');
-  // Initialize storage if empty
-  chrome.storage.local.get(['aegis_evidence_vault', 'aegis_honeypot_logs', 'aegis_honeypot_stats'], (result) => {
-    if (!result.aegis_evidence_vault) {
-      chrome.storage.local.set({ aegis_evidence_vault: [] });
-    }
-    if (!result.aegis_honeypot_logs) {
-      chrome.storage.local.set({ aegis_honeypot_logs: [] });
-    }
-    if (!result.aegis_honeypot_stats) {
-      chrome.storage.local.set({ aegis_honeypot_stats: { totalBaited: 0, decoyInput: 0, apiHook: 0, decoyLink: 0 } });
-    }
-  });
+console.log('[AegisHer] Service Worker active with Privacy Engine.');
+
+// Initialize privacy engine & retention policies
+chrome.runtime.onInstalled.addListener(async () => {
+  console.log('[AegisHer] Extension installed. Initializing local storage and privacy engine.');
+  try {
+    await self.PrivacyEngine.init();
+    const settings = await self.PrivacySettings.getSettings();
+    await self.StorageManager.enforceRetention(settings.retentionDays || 30);
+  } catch (err) {
+    console.error('[AegisHer] Initialization error:', err);
+  }
 });
 
-// Heuristic Risk Scoring Engine for URLs
-function calculateUrlRiskScore(urlString) {
-  let score = 0;
-  const factors = [];
+// Allowlist of permitted message actions
+const ALLOWED_ACTIONS = new Set([
+  'UPDATE_LIVE_PAGE_STATS',
+  'ANALYZE_LINK',
+  'THREAT_DETECTED',
+  'GET_EVIDENCE_VAULT',
+  'GET_FULL_EVIDENCE_BY_ID',
+  'CLEAR_VAULT',
+  'DELETE_EVIDENCE',
+  'HONEYPOT_TRIGGERED',
+  'MANUAL_VAULT_CAPTURE',
+  'GET_PRIVACY_STATUS',
+  'UPDATE_PRIVACY_SETTINGS',
+  'GET_PRIVACY_SETTINGS',
+  'ENFORCE_RETENTION'
+]);
 
-  try {
-    const urlObj = new URL(urlString);
-    const hostname = urlObj.hostname.toLowerCase();
-    const pathname = urlObj.pathname.toLowerCase();
-    const fullUrl = urlString.toLowerCase();
-
-    // 1. IP address hostname check
-    const ipRegex = /^(\d{1,3}\.){3}\d{1,3}$/;
-    if (ipRegex.test(hostname)) {
-      score += 40;
-      factors.push('Host uses raw IP address instead of domain name (+40)');
-    }
-
-    // 2. Suspicious High-Risk TLD check
-    const highRiskTLDs = ['.xyz', '.top', '.phishing', '.cc', '.ru', '.work', '.click', '.tk', '.ml', '.ga', '.cf', '.gq', '.biz', '.info', '.zip', '.mov', '.country', '.kim'];
-    if (highRiskTLDs.some(tld => hostname.endsWith(tld))) {
-      score += 30;
-      factors.push('Domain uses high-risk top-level domain (+30)');
-    }
-
-    // 3. Deceptive or Sensitive Keywords in URL
-    const threatKeywords = ['login', 'verify', 'account', 'security', 'update', 'banking', 'paypal', 'crypto', 'wallet', 'claim', 'nude', 'leak', 'threat', 'ransom', 'blackmail', 'extort', 'passcode', 'credential'];
-    const matchedKeywords = threatKeywords.filter(kw => fullUrl.includes(kw));
-    if (matchedKeywords.length > 0) {
-      const kwScore = Math.min(30, matchedKeywords.length * 15);
-      score += kwScore;
-      factors.push(`Contains suspicious security/threat keywords: [${matchedKeywords.join(', ')}] (+${kwScore})`);
-    }
-
-    // 4. Excessive Subdomains or Typo-squatting indicators
-    const domainParts = hostname.split('.');
-    if (domainParts.length > 3) {
-      score += 15;
-      factors.push('Excessive subdomain depth indicating potential spoofing (+15)');
-    }
-
-    // 5. Insecure Protocol for Sensitive Operations
-    if (urlObj.protocol === 'http:' && matchedKeywords.length > 0) {
-      score += 20;
-      factors.push('Insecure HTTP connection for login/sensitive parameters (+20)');
-    }
-
-    // 6. Long URL / Encoded Entropy
-    if (fullUrl.length > 130) {
-      score += 10;
-      factors.push('Excessively long URL with possible obfuscation (+10)');
-    }
-
-  } catch (e) {
-    // Malformed URL
-    score += 50;
-    factors.push('Malformed or unparseable URL (+50)');
-  }
-
-  score = Math.min(100, Math.max(0, score));
-
-  let riskLevel = 'LOW';
-  if (score >= 75) riskLevel = 'CRITICAL';
-  else if (score >= 60) riskLevel = 'HIGH';
-  else if (score >= 35) riskLevel = 'MEDIUM';
-
-  return { score, riskLevel, factors };
+// Helper for payload string length validation
+function validateStringField(val, maxLength = 2048) {
+  if (val === undefined || val === null) return true;
+  return typeof val === 'string' && val.length <= maxLength;
 }
 
-// Listen for messages from content scripts or popup
+// Hardened message router
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  // 1. Validate sender identity (must originate from this extension instance)
+  if (!sender || sender.id !== chrome.runtime.id) {
+    console.warn('[AegisHer Security] Rejected message from unverified sender:', sender);
+    sendResponse({ success: false, error: 'Unauthorized sender identity' });
+    return false;
+  }
+
+  // 2. Validate action against strict allowlist
+  if (!request || typeof request !== 'object' || !ALLOWED_ACTIONS.has(request.action)) {
+    console.warn('[AegisHer Security] Rejected unlisted action:', request ? request.action : 'null');
+    sendResponse({ success: false, error: 'Invalid or disallowed action' });
+    return false;
+  }
+
+  // 3. Payload validation
+  if (request.url && !validateStringField(request.url, 2048)) {
+    sendResponse({ success: false, error: 'URL exceeds maximum length (2048 chars)' });
+    return false;
+  }
+  if (request.snippet && !validateStringField(request.snippet, 10000)) {
+    sendResponse({ success: false, error: 'Snippet exceeds maximum length (10000 chars)' });
+    return false;
+  }
+  if (request.title && !validateStringField(request.title, 500)) {
+    sendResponse({ success: false, error: 'Title exceeds maximum length (500 chars)' });
+    return false;
+  }
+
+  // Action: Live page statistics
   if (request.action === 'UPDATE_LIVE_PAGE_STATS') {
     const tabId = sender.tab ? sender.tab.id : 'global';
-    chrome.storage.local.set({
-      [`tab_stats_${tabId}`]: request.stats
-    });
-    return true;
+    chrome.storage.local.set({ [`tab_stats_${tabId}`]: request.stats });
+    sendResponse({ success: true });
+    return false;
   }
 
+  // Action: URL Analysis (100% Local Heuristics)
   if (request.action === 'ANALYZE_LINK') {
-    fetch('http://localhost:5000/api/analyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: request.url })
-    })
-      .then(res => res.json())
-      .then(data => {
-        sendResponse({
-          score: data.score,
-          riskLevel: data.riskLevel || 'LOW',
-          factors: data.factors || []
-        });
-      })
+    self.PrivacyEngine.analyzeUrl(request.url)
+      .then(result => sendResponse(result))
       .catch(err => {
-        console.warn('[AegisHer Background] Local backend offline, falling back to local heuristic calculation:', err);
-        const analysis = calculateUrlRiskScore(request.url);
-        sendResponse(analysis);
+        console.warn('[AegisHer] URL analysis fallback:', err);
+        const fallback = self.LocalAnalyzer.calculateUrlRiskScore(request.url);
+        sendResponse(fallback);
       });
-    return true;
+    return true; // Keep channel open for async response
   }
 
+  // Action: High-Severity Threat Detected
   if (request.action === 'THREAT_DETECTED') {
     const { score, threatType, matches, snippet, url, title } = request;
 
     if (score < 80) {
       sendResponse({ success: false, reason: 'Threat score below 80 threshold' });
-      return true;
+      return false;
     }
 
     const targetWindowId = (sender.tab && sender.tab.windowId) ? sender.tab.windowId : null;
     const targetUrl = (sender.tab && sender.tab.url) ? sender.tab.url : (url || 'Unknown URL');
     const targetTitle = (sender.tab && sender.tab.title) ? sender.tab.title : (title || 'Page Capture');
 
-    // Capture visible tab screenshot for the specific target window
-    chrome.tabs.captureVisibleTab(targetWindowId, { format: 'jpeg', quality: 60 }, (dataUrl) => {
+    chrome.tabs.captureVisibleTab(targetWindowId, { format: 'jpeg', quality: 60 }, async (dataUrl) => {
       const lastError = chrome.runtime.lastError;
       const screenshotData = lastError ? null : dataUrl;
 
-      const evidenceRecord = {
-        id: 'ev_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
-        timestamp: new Date().toISOString(),
-        url: targetUrl,
-        title: targetTitle,
-        threatScore: score,
-        threatType: threatType || 'HIGH_RISK_THREAT',
-        threatCategory: threatType || 'HIGH_RISK_THREAT',
-        matches: matches || [],
-        snippet: snippet || '',
-        screenshot: screenshotData
-      };
+      try {
+        const result = await self.PrivacyEngine.handleThreatEvidence({
+          timestamp: new Date().toISOString(),
+          url: targetUrl,
+          title: targetTitle,
+          threatScore: score,
+          threatType: threatType || 'HIGH_RISK_THREAT',
+          threatCategory: threatType || 'HIGH_RISK_THREAT',
+          matches: Array.isArray(matches) ? matches : [],
+          snippet: snippet || '',
+          isHoneypot: Boolean(request.isHoneypot)
+        }, screenshotData);
 
-      chrome.storage.local.get({ aegis_vault: [], aegis_evidence_vault: [] }, (res) => {
-        const currentVault = res.aegis_vault || res.aegis_evidence_vault || [];
-        currentVault.unshift(evidenceRecord);
-        const cappedVault = currentVault.slice(0, 20); // Capped to 20 items
+        // Broadcast realtime alert to extension views
+        chrome.runtime.sendMessage({
+          action: 'REALTIME_ALERT',
+          threat: result.evidence
+        }).catch(() => {});
 
-        chrome.storage.local.set({
-          aegis_vault: cappedVault,
-          aegis_evidence_vault: cappedVault
-        }, () => {
-          console.log(`[AegisHer] High-severity threat evidence vaulted. Type: ${threatType}, Score: ${score}, ID: ${evidenceRecord.id}`);
-
-          fetch('http://localhost:5000/api/telemetry', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              timestamp: evidenceRecord.timestamp,
-              event: 'THREAT_DETECTED',
-              threatType: evidenceRecord.threatType,
-              score: evidenceRecord.threatScore,
-              trapType: 'DOM_CONTENT_ANALYSIS',
-              url: evidenceRecord.url,
-              details: evidenceRecord.snippet
-            })
-          }).catch(err => console.warn('[AegisHer Background] Local telemetry server offline.'));
-
-          chrome.runtime.sendMessage({
-            action: 'REALTIME_ALERT',
-            threat: evidenceRecord
-          }).catch(e => { /* ignore error when views closed */ });
-
-          sendResponse({ success: true, evidenceId: evidenceRecord.id });
-        });
-      });
+        sendResponse({ success: true, saved: result.saved, evidenceId: result.evidenceId });
+      } catch (err) {
+        console.error('[AegisHer] Failed to store threat evidence:', err);
+        sendResponse({ success: false, error: err.message });
+      }
     });
 
-    return true; // Keep channel open for async response
+    return true; // Async channel
   }
 
-  if (request.action === 'GET_EVIDENCE_VAULT') {
-    chrome.storage.local.get({ aegis_evidence_vault: [], aegis_vault: [] }, (res) => {
-      sendResponse({ vault: res.aegis_vault || res.aegis_evidence_vault || [] });
-    });
-    return true;
-  }
-
-  if (request.action === 'CLEAR_VAULT') {
-    chrome.storage.local.set({
-      aegis_vault: [],
-      aegis_evidence_vault: []
-    }, () => {
-      console.log('[AegisHer] Evidence vault cleared.');
-      chrome.runtime.sendMessage({ action: 'REALTIME_ALERT' }).catch(e => {});
-      sendResponse({ success: true });
-    });
-    return true;
-  }
-
-  if (request.action === 'HONEYPOT_TRIGGERED') {
-    const { trapType, detail, score, threatType, url, title } = request;
-
-    chrome.storage.local.get({ aegis_honeypot_stats: { totalBaited: 0, decoyInput: 0, apiHook: 0, decoyLink: 0 } }, (res) => {
-      const hpStats = res.aegis_honeypot_stats || { totalBaited: 0, decoyInput: 0, apiHook: 0, decoyLink: 0 };
-      hpStats.totalBaited += 1;
-
-      chrome.storage.local.set({ aegis_honeypot_stats: hpStats }, () => {
-        sendResponse({ success: true, logged: true });
-      });
-    });
-    return true;
-  }
-
+  // Action: Manual Evidence Capture from Active Tab
   if (request.action === 'MANUAL_VAULT_CAPTURE') {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const activeTab = tabs && tabs[0];
@@ -228,59 +150,124 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       const targetUrl = activeTab ? activeTab.url : (request.url || 'Active Tab');
       const targetTitle = activeTab ? activeTab.title : (request.title || 'Manual Evidence Capture');
 
-      chrome.tabs.captureVisibleTab(targetWindowId, { format: 'jpeg', quality: 60 }, (dataUrl) => {
+      chrome.tabs.captureVisibleTab(targetWindowId, { format: 'jpeg', quality: 60 }, async (dataUrl) => {
         const lastError = chrome.runtime.lastError;
         const screenshotData = lastError ? null : dataUrl;
 
-        const evidenceRecord = {
-          id: 'ev_manual_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
-          timestamp: new Date().toISOString(),
-          url: targetUrl,
-          title: targetTitle,
-          threatScore: 'N/A',
-          threatType: 'USER_MANUAL_REPORT',
-          threatCategory: 'USER_MANUAL_REPORT',
-          matches: ['USER_MANUAL_REPORT'],
-          snippet: 'Manually vaulted by user via AegisHer Shield overlay.',
-          screenshot: screenshotData
-        };
+        try {
+          const result = await self.PrivacyEngine.handleThreatEvidence({
+            timestamp: new Date().toISOString(),
+            url: targetUrl,
+            title: targetTitle,
+            threatScore: 'N/A',
+            threatType: 'USER_MANUAL_REPORT',
+            threatCategory: 'USER_MANUAL_REPORT',
+            matches: ['USER_MANUAL_REPORT'],
+            snippet: 'Manually vaulted by user via AegisHer Shield overlay.',
+            isHoneypot: false
+          }, screenshotData);
 
-        chrome.storage.local.get({ aegis_vault: [], aegis_evidence_vault: [] }, (res) => {
-          const currentVault = res.aegis_vault || res.aegis_evidence_vault || [];
-          currentVault.unshift(evidenceRecord);
-          const cappedVault = currentVault.slice(0, 20);
+          chrome.runtime.sendMessage({
+            action: 'REALTIME_ALERT',
+            threat: result.evidence
+          }).catch(() => {});
 
-          chrome.storage.local.set({
-            aegis_vault: cappedVault,
-            aegis_evidence_vault: cappedVault
-          }, () => {
-            console.log(`[AegisHer] Manual evidence vaulted successfully. ID: ${evidenceRecord.id}`);
-
-            fetch('http://localhost:5000/api/telemetry', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                timestamp: evidenceRecord.timestamp,
-                event: 'MANUAL_VAULT_CAPTURE',
-                threatType: evidenceRecord.threatType,
-                score: evidenceRecord.threatScore,
-                trapType: 'MANUAL_EVIDENCE',
-                url: evidenceRecord.url,
-                details: evidenceRecord.snippet
-              })
-            }).catch(err => console.warn('[AegisHer Background] Local telemetry server offline.'));
-
-            chrome.runtime.sendMessage({
-              action: 'REALTIME_ALERT',
-              threat: evidenceRecord
-            }).catch(e => { /* ignore error when views closed */ });
-
-            sendResponse({ success: true, evidenceId: evidenceRecord.id });
-          });
-        });
+          sendResponse({ success: true, evidenceId: result.evidenceId });
+        } catch (err) {
+          console.error('[AegisHer] Manual capture error:', err);
+          sendResponse({ success: false, error: err.message });
+        }
       });
     });
 
-    return true; // Keep channel open for async response
+    return true; // Async channel
+  }
+
+  // Action: Retrieve Vaulted Evidence List
+  if (request.action === 'GET_EVIDENCE_VAULT') {
+    self.StorageManager.getAllEvidence()
+      .then(items => sendResponse({ vault: items }))
+      .catch(err => {
+        // Fallback to chrome.storage.local metadata
+        chrome.storage.local.get({ aegis_vault: [], aegis_evidence_vault: [] }, (res) => {
+          sendResponse({ vault: res.aegis_vault || res.aegis_evidence_vault || [] });
+        });
+      });
+    return true;
+  }
+
+  // Action: Retrieve Full Evidence Record by ID (including full screenshot)
+  if (request.action === 'GET_FULL_EVIDENCE_BY_ID') {
+    self.StorageManager.getEvidenceById(request.id)
+      .then(item => sendResponse({ success: true, item: item }))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  // Action: Delete Single Evidence Item
+  if (request.action === 'DELETE_EVIDENCE') {
+    self.StorageManager.deleteEvidence(request.id)
+      .then(() => sendResponse({ success: true }))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  // Action: Clear Vault Completely
+  if (request.action === 'CLEAR_VAULT') {
+    self.StorageManager.clearVault()
+      .then(() => {
+        console.log('[AegisHer] Evidence vault wiped locally.');
+        chrome.runtime.sendMessage({ action: 'REALTIME_ALERT' }).catch(() => {});
+        sendResponse({ success: true });
+      })
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  // Action: Honeypot Triggered Event
+  if (request.action === 'HONEYPOT_TRIGGERED') {
+    chrome.storage.local.get({ aegis_honeypot_stats: { totalBaited: 0, decoyInput: 0, apiHook: 0, decoyLink: 0 } }, (res) => {
+      const hpStats = res.aegis_honeypot_stats || { totalBaited: 0, decoyInput: 0, apiHook: 0, decoyLink: 0 };
+      hpStats.totalBaited += 1;
+      chrome.storage.local.set({ aegis_honeypot_stats: hpStats }, () => {
+        sendResponse({ success: true, logged: true });
+      });
+    });
+    return true;
+  }
+
+  // Action: Query Live Privacy Status
+  if (request.action === 'GET_PRIVACY_STATUS') {
+    const status = self.PrivacyEngine.getStatus();
+    self.PrivacySettings.getSettings().then(settings => {
+      sendResponse({ status: { ...status, settings } });
+    });
+    return true;
+  }
+
+  // Action: Query / Update Privacy Settings
+  if (request.action === 'GET_PRIVACY_SETTINGS') {
+    self.PrivacySettings.getSettings().then(settings => sendResponse({ settings }));
+    return true;
+  }
+
+  if (request.action === 'UPDATE_PRIVACY_SETTINGS') {
+    self.PrivacySettings.updateSettings(request.settings || {})
+      .then(updated => {
+        if (request.settings && request.settings.retentionDays) {
+          self.StorageManager.enforceRetention(request.settings.retentionDays);
+        }
+        sendResponse({ success: true, settings: updated });
+      })
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'ENFORCE_RETENTION') {
+    const days = request.days || 30;
+    self.StorageManager.enforceRetention(days)
+      .then(count => sendResponse({ success: true, deletedCount: count }))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
   }
 });
