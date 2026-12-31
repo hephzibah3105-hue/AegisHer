@@ -9,10 +9,19 @@
   // Cache for URL link evaluation results
   const linkRiskCache = new Map();
   const scannedUrls = new Set();
+  const scannedNodes = new WeakSet();
+  const pendingScanNodes = new Set();
+  const alertedSignatures = new Set();
   let currentDetectedThreatCount = 0;
   let isShieldGloballyActive = true;
+  let hasLoadedShieldState = false;
   let isLocalAIActive = true;
-  let hasVaultedThisSession = false;
+  let domObserver = null;
+  let isMonitoringActive = false;
+  let linkScanTimeout = null;
+  let textScanTimeout = null;
+  let typingTimer = null;
+  let globalListenersAttached = false;
 
   const WHITELISTED_DOMAINS = [
     'google.com',
@@ -34,11 +43,11 @@
     }
   }
 
-  let scanTimeout = null;
   function scheduleLinkScan() {
-    if (scanTimeout) return;
-    scanTimeout = setTimeout(() => {
-      scanTimeout = null;
+    if (!isShieldGloballyActive || linkScanTimeout) return;
+    linkScanTimeout = setTimeout(() => {
+      linkScanTimeout = null;
+      if (!chrome.runtime?.id || !isShieldGloballyActive) return;
       const links = document.querySelectorAll('a[href]');
       links.forEach(link => {
         const href = link.getAttribute('href');
@@ -70,15 +79,16 @@
     if (chrome.runtime?.id) {
       chrome.storage.local.get({ aegis_shield_active: true, aegis_privacy_settings: null }, (res) => {
         if (!chrome.runtime?.id) return;
+        hasLoadedShieldState = true;
         isShieldGloballyActive = res.aegis_shield_active !== false;
 
         const privacy = res.aegis_privacy_settings || {};
         isLocalAIActive = privacy.localActive !== false;
 
         if (!isShieldGloballyActive) {
-          removeShieldWidgetAndAlerts();
+          stopMonitoring();
         } else {
-          init();
+          startMonitoring();
         }
       });
     }
@@ -86,16 +96,38 @@
     console.warn('[AegisHer] Extension context invalidated on load:', e);
   }
 
+  // Listen for chrome.storage.onChanged so popup/dashboard/content script stay in sync immediately
+  if (chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local' || !chrome.runtime?.id) return;
+      if (changes.aegis_shield_active !== undefined) {
+        const nextActive = changes.aegis_shield_active.newValue !== false;
+        if (nextActive !== isShieldGloballyActive) {
+          isShieldGloballyActive = nextActive;
+          if (!isShieldGloballyActive) {
+            stopMonitoring();
+          } else {
+            startMonitoring();
+          }
+        }
+      }
+      if (changes.aegis_privacy_settings !== undefined) {
+        const privacy = changes.aegis_privacy_settings.newValue || {};
+        isLocalAIActive = privacy.localActive !== false;
+      }
+    });
+  }
+
   // Listen for real-time messages from extension popup or background worker
   if (chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!chrome.runtime?.id) return;
       if (message.action === 'TOGGLE_GLOBAL_SHIELD') {
-        isShieldGloballyActive = message.shieldActive;
+        isShieldGloballyActive = message.shieldActive !== false;
         if (!isShieldGloballyActive) {
-          removeShieldWidgetAndAlerts();
+          stopMonitoring();
         } else {
-          location.reload();
+          startMonitoring();
         }
       } else if (message.action === 'PRIVACY_SETTINGS_CHANGED') {
         if (message.settings) {
@@ -146,6 +178,7 @@
 
     widget.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest('.aegis-close-btn')) return;
       isDragging = true;
       startX = e.clientX;
       startY = e.clientY;
@@ -195,7 +228,7 @@
 
   // Floating Shield Indicator
   function injectShieldWidget() {
-    if (!chrome.runtime?.id || !isShieldGloballyActive) return;
+    if (!chrome.runtime?.id || !isShieldGloballyActive || !document.body) return;
     if (document.getElementById('aegis-shield-widget')) return;
 
     const shield = document.createElement('div');
@@ -209,8 +242,21 @@
     textSpan.className = 'aegis-text';
     textSpan.textContent = '🛡️ AegisHer AI Shield — ON';
 
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'aegis-close-btn';
+    closeBtn.setAttribute('aria-label', 'Dismiss threat alert');
+    closeBtn.title = 'Dismiss alert';
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      updateShieldState(false);
+    });
+
     shield.appendChild(dot);
     shield.appendChild(textSpan);
+    shield.appendChild(closeBtn);
 
     document.body.appendChild(shield);
     enableWidgetDragging(shield);
@@ -218,6 +264,7 @@
 
   function updateShieldState(alertMode, message) {
     if (!chrome.runtime?.id || !isShieldGloballyActive) return;
+    injectShieldWidget();
     const shield = document.getElementById('aegis-shield-widget');
     if (!shield) return;
 
@@ -433,93 +480,167 @@
     return false;
   }
 
-  function getCandidateTextBlocks(customText) {
-    const blocks = [];
-    if (customText && typeof customText === 'string' && customText.trim().length >= 8) {
-      if (!isIgnoredUIContent(customText)) {
-        blocks.push(customText.trim());
-      }
+  const SKIPPED_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'BUTTON', 'HEAD', 'META', 'LINK']);
+
+  function isAegisNode(node) {
+    if (!node) return false;
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    if (!el) return false;
+    if (typeof el.id === 'string' && el.id.startsWith('aegis-')) return true;
+    if (el.closest && el.closest('[id^="aegis-"], [id*="aegis-"], [class*="aegis-shield"], [class*="aegis-toast"], [class*="aegis-modal"]')) {
+      return true;
+    }
+    return false;
+  }
+
+  function shouldSkipElement(el) {
+    if (!el || el.nodeType !== 1) return true;
+    if (SKIPPED_TAGS.has(el.tagName)) return true;
+    if (isAegisNode(el)) return true;
+    if (el.closest && el.closest('script, style, noscript, svg, input, textarea, [id^="aegis-"]')) return true;
+    return false;
+  }
+
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    return true;
+  }
+
+  function analyzeAndReportText(text, sourceEl) {
+    if (!chrome.runtime?.id || !isShieldGloballyActive || !isLocalAIActive) return false;
+    if (isCurrentSiteWhitelisted()) return false;
+    if (!text || text.length < 8 || isIgnoredUIContent(text)) return false;
+
+    if (typeof LocalAnalyzer === 'undefined' || !LocalAnalyzer.analyzeTextLocally) return false;
+
+    const result = LocalAnalyzer.analyzeTextLocally(text);
+    if (!result || result.score < 80 || result.category === 'SAFE') return false;
+
+    const totalScore = result.score;
+    const primaryCategory = result.category;
+    const snippet = result.snippet || text.substring(0, 300);
+    const sig = `${primaryCategory}:${snippet.trim().toLowerCase().slice(0, 80)}`;
+
+    if (alertedSignatures.has(sig)) return false;
+    alertedSignatures.add(sig);
+
+    if (sourceEl && sourceEl.nodeType === 1) {
+      scannedNodes.add(sourceEl);
     }
 
-    if (!document.body) return blocks;
+    showToastAlert('🚨 AegisHer Shield: ' + primaryCategory.replace(/_/g, ' ') + ' (' + totalScore + '/100) — Evidence Vaulted');
+    updateShieldState(true, '🚨 AegisHer — THREAT VAULTED (' + totalScore + '/100)');
+
+    try {
+      chrome.runtime.sendMessage({
+        action: 'THREAT_DETECTED',
+        score: totalScore,
+        threatType: primaryCategory,
+        matches: result.matches,
+        snippet: snippet,
+        url: window.location.href,
+        title: document.title || 'Security Incident'
+      });
+    } catch (e) {
+      console.warn('[AegisHer] Threat alert delivery notice:', e);
+    }
+
+    currentDetectedThreatCount += 1;
+    return true;
+  }
+
+  function getCandidateElementsFromRoot(root) {
+    const elements = [];
+    if (!root || root.nodeType !== 1) return elements;
+    if (shouldSkipElement(root)) return elements;
 
     const selectors = [
       '[class*="message"]', '[class*="comment"]', '[class*="post"]', '[class*="chat"]',
-      'p', 'article', 'section', 'li', 'textarea', 'input[type="text"]', '[contenteditable="true"]'
+      '[data-testid*="msg"]', '[role="row"]', 'p', 'article', 'section', 'li',
+      'span[dir="ltr"]', 'div[dir="ltr"]', '[contenteditable="true"]'
     ];
 
-    const elements = document.body.querySelectorAll(selectors.join(','));
-    const seen = new Set();
+    if (root.matches && root.matches(selectors.join(','))) {
+      elements.push(root);
+    }
+    if (root.querySelectorAll) {
+      root.querySelectorAll(selectors.join(',')).forEach(el => {
+        if (!shouldSkipElement(el)) elements.push(el);
+      });
+    }
+    // Also consider leaf text containers added dynamically (e.g. generic chat bubbles)
+    if (elements.length === 0 && root.textContent && root.textContent.trim().length >= 8 && root.textContent.trim().length <= 1500) {
+      elements.push(root);
+    }
 
-    elements.forEach(el => {
-      if (el.closest('header, nav, footer, script, style, svg, button, [id*="aegis"]')) return;
-
-      const txt = (el.value || el.innerText || el.textContent || '').trim();
-      if (txt.length >= 8 && txt.length <= 1500 && !seen.has(txt) && !isIgnoredUIContent(txt)) {
-        seen.add(txt);
-        blocks.push(txt);
-      }
-    });
-
-    return blocks;
+    return elements;
   }
 
   function scanPageTextThreats(customText) {
     if (!chrome.runtime?.id || !isShieldGloballyActive || !isLocalAIActive) return;
+    if (isCurrentSiteWhitelisted()) return;
 
+    if (customText && typeof customText === 'string' && customText.trim().length >= 8) {
+      if (analyzeAndReportText(customText.trim())) return;
+    }
+
+    if (!document.body) return;
+
+    const candidates = getCandidateElementsFromRoot(document.body);
+    const seenTexts = new Set();
+
+    for (const el of candidates) {
+      if (scannedNodes.has(el) || shouldSkipElement(el) || !isElementVisible(el)) continue;
+
+      const txt = (el.innerText || el.textContent || '').trim();
+      if (txt.length < 8 || txt.length > 1500) continue;
+
+      // Mark scanned so we don't keep re-scanning static benign DOM elements
+      scannedNodes.add(el);
+
+      if (seenTexts.has(txt) || isIgnoredUIContent(txt)) continue;
+      seenTexts.add(txt);
+
+      analyzeAndReportText(txt, el);
+    }
+  }
+
+  function scanPendingNodes() {
+    if (!chrome.runtime?.id || !isShieldGloballyActive || !isLocalAIActive) {
+      pendingScanNodes.clear();
+      return;
+    }
     if (isCurrentSiteWhitelisted()) {
-      if (typeof updateShieldState === 'function') updateShieldState(false);
+      pendingScanNodes.clear();
       return;
     }
 
-    const blocks = getCandidateTextBlocks(customText);
-    if (!blocks || blocks.length === 0) {
-      if (typeof updateShieldState === 'function') updateShieldState(false);
-      return;
-    }
+    const nodes = Array.from(pendingScanNodes);
+    pendingScanNodes.clear();
 
-    let detectedThreat = null;
+    const seenTexts = new Set();
 
-    for (const blockText of blocks) {
-      // Use LocalAnalyzer module
-      if (typeof LocalAnalyzer !== 'undefined' && LocalAnalyzer.analyzeTextLocally) {
-        const result = LocalAnalyzer.analyzeTextLocally(blockText);
-        if (result && result.score >= 80 && result.category !== 'SAFE') {
-          detectedThreat = result;
-          break;
-        }
+    for (const node of nodes) {
+      if (!node || !node.isConnected) continue;
+      if (isAegisNode(node)) continue;
+
+      const rootEl = node.nodeType === 1 ? node : node.parentElement;
+      if (!rootEl || shouldSkipElement(rootEl) || !isElementVisible(rootEl)) continue;
+
+      const candidates = getCandidateElementsFromRoot(rootEl);
+      for (const el of candidates) {
+        if (scannedNodes.has(el) || shouldSkipElement(el) || !isElementVisible(el)) continue;
+        const txt = (el.innerText || el.textContent || '').trim();
+        if (txt.length < 8 || txt.length > 1500) continue;
+
+        scannedNodes.add(el);
+        if (seenTexts.has(txt) || isIgnoredUIContent(txt)) continue;
+        seenTexts.add(txt);
+
+        analyzeAndReportText(txt, el);
       }
-    }
-
-    if (!detectedThreat || detectedThreat.score < 80) {
-      if (typeof updateShieldState === 'function') updateShieldState(false);
-      return;
-    }
-
-    const totalScore = detectedThreat.score;
-    const primaryCategory = detectedThreat.category;
-    const snippet = detectedThreat.snippet;
-
-    if (totalScore >= 80 && !hasVaultedThisSession) {
-      showToastAlert('🚨 AegisHer Shield: ' + primaryCategory.replace(/_/g, ' ') + ' (' + totalScore + '/100) — Evidence Vaulted');
-      updateShieldState(true, '🚨 AegisHer — THREAT VAULTED (' + totalScore + '/100)');
-
-      try {
-        chrome.runtime.sendMessage({
-          action: 'THREAT_DETECTED',
-          score: totalScore,
-          threatType: primaryCategory,
-          matches: detectedThreat.matches,
-          snippet: snippet,
-          url: window.location.href,
-          title: document.title || 'Security Incident'
-        });
-      } catch (e) {
-        console.warn('[AegisHer] Threat alert delivery notice:', e);
-      }
-
-      hasVaultedThisSession = true;
-      currentDetectedThreatCount += 1;
     }
   }
 
@@ -602,54 +723,63 @@
     }, 4500);
   }
 
-  let isInitialized = false;
-  let textScanTimeout = null;
-  function scheduleTextScan() {
-    if (textScanTimeout) return;
+  function schedulePendingScan() {
+    if (!isShieldGloballyActive) return;
+    if (textScanTimeout) clearTimeout(textScanTimeout);
     textScanTimeout = setTimeout(() => {
       textScanTimeout = null;
-      scanPageTextThreats();
-    }, 500);
+      scanPendingNodes();
+    }, 350);
   }
 
-  function init() {
-    if (isInitialized) return;
-    if (!chrome.runtime?.id || !isShieldGloballyActive) return;
-    isInitialized = true;
+  function handleDomMutations(mutations) {
+    if (!chrome.runtime?.id || !isShieldGloballyActive || !isLocalAIActive) return;
 
-    injectShieldWidget();
-    scheduleLinkScan();
-    scanPageTextThreats();
+    let hasRelevantMutation = false;
 
-    // Observe DOM mutations for incoming chat messages
-    // Ignore mutations originating from AegisHer UI elements
-    const observer = new MutationObserver((mutations) => {
-      if (!chrome.runtime?.id || !isShieldGloballyActive) return;
-      const isAegisMutation = mutations.every(mutation => {
-        const target = mutation.target;
-        if (!target) return true;
-        const targetId = target.id || '';
-        if (typeof targetId === 'string' && targetId.startsWith('aegis-')) return true;
-        if (target.closest && target.closest('[id*="aegis"]')) return true;
-        return false;
-      });
+    for (const mutation of mutations) {
+      if (isAegisNode(mutation.target)) continue;
 
-      if (isAegisMutation) return;
-
-      scheduleLinkScan();
-      scheduleTextScan();
-    });
-
-    if (document.body) {
-      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      if (mutation.type === 'childList') {
+        mutation.addedNodes.forEach(node => {
+          if (node.nodeType === 1) {
+            if (shouldSkipElement(node)) return;
+            pendingScanNodes.add(node);
+            hasRelevantMutation = true;
+          } else if (node.nodeType === 3 && node.textContent && node.textContent.trim().length >= 8) {
+            const parent = node.parentElement;
+            if (parent && !shouldSkipElement(parent)) {
+              pendingScanNodes.add(parent);
+              hasRelevantMutation = true;
+            }
+          }
+        });
+      } else if (mutation.type === 'characterData') {
+        const parent = mutation.target && mutation.target.parentElement;
+        if (parent && !shouldSkipElement(parent)) {
+          // Text changed inside an existing node, allow re-scanning this updated element
+          scannedNodes.delete(parent);
+          pendingScanNodes.add(parent);
+          hasRelevantMutation = true;
+        }
+      }
     }
 
+    if (hasRelevantMutation) {
+      scheduleLinkScan();
+      schedulePendingScan();
+    }
+  }
+
+  function attachGlobalListeners() {
+    if (globalListenersAttached) return;
+    globalListenersAttached = true;
+
     // Typing scanner
-    let typingTimer = null;
     document.addEventListener('input', (e) => {
-      if (!chrome.runtime?.id || !isShieldGloballyActive) return;
+      if (!chrome.runtime?.id || !isShieldGloballyActive || !isLocalAIActive) return;
       const target = e.target;
-      if (!target) return;
+      if (!target || isAegisNode(target)) return;
 
       const isInputOrTextarea = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA';
       const isContentEditable = target.isContentEditable || target.getAttribute('contenteditable') === 'true';
@@ -657,27 +787,70 @@
       if (isInputOrTextarea || isContentEditable) {
         clearTimeout(typingTimer);
         typingTimer = setTimeout(() => {
-          if (!chrome.runtime?.id || !isShieldGloballyActive) return;
+          if (!chrome.runtime?.id || !isShieldGloballyActive || !isLocalAIActive) return;
           const typedText = target.value || target.innerText || target.textContent || '';
           if (typedText.trim().length >= 8) {
-            scanPageTextThreats(typedText);
+            analyzeAndReportText(typedText.trim(), target);
           }
         }, 350);
       }
     }, true);
 
     window.addEventListener('load', () => {
+      if (!isShieldGloballyActive) return;
       scheduleLinkScan();
       setTimeout(scanPageTextThreats, 800);
     });
   }
 
+  function startMonitoring() {
+    if (!chrome.runtime?.id || !isShieldGloballyActive) return;
+    if (isMonitoringActive) return;
+    isMonitoringActive = true;
+
+    attachGlobalListeners();
+    injectShieldWidget();
+    scheduleLinkScan();
+    scanPageTextThreats();
+
+    if (document.body) {
+      if (!domObserver) {
+        domObserver = new MutationObserver(handleDomMutations);
+      }
+      domObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true
+      });
+    }
+  }
+
+  function stopMonitoring() {
+    isMonitoringActive = false;
+
+    if (domObserver) {
+      domObserver.disconnect();
+    }
+    if (textScanTimeout) {
+      clearTimeout(textScanTimeout);
+      textScanTimeout = null;
+    }
+    if (linkScanTimeout) {
+      clearTimeout(linkScanTimeout);
+      linkScanTimeout = null;
+    }
+    if (typingTimer) {
+      clearTimeout(typingTimer);
+      typingTimer = null;
+    }
+    pendingScanNodes.clear();
+    removeShieldWidgetAndAlerts();
+  }
+
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
-      if (chrome.runtime?.id && isShieldGloballyActive) init();
+      if (chrome.runtime?.id && hasLoadedShieldState && isShieldGloballyActive) startMonitoring();
     });
-  } else {
-    if (chrome.runtime?.id && isShieldGloballyActive) init();
   }
 
   window.__AegisHerTestScan = scanPageTextThreats;

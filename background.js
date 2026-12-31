@@ -86,13 +86,19 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   // Action: URL Analysis (100% Local Heuristics)
   if (request.action === 'ANALYZE_LINK') {
-    self.PrivacyEngine.analyzeUrl(request.url)
-      .then(result => sendResponse(result))
-      .catch(err => {
-        console.warn('[AegisHer] URL analysis fallback:', err);
-        const fallback = self.LocalAnalyzer.calculateUrlRiskScore(request.url);
-        sendResponse(fallback);
-      });
+    chrome.storage.local.get({ aegis_shield_active: true }, (res) => {
+      if (res.aegis_shield_active === false) {
+        sendResponse({ score: 0, riskLevel: 'PAUSED', factors: ['Shield protection is paused'] });
+        return;
+      }
+      self.PrivacyEngine.analyzeUrl(request.url)
+        .then(result => sendResponse(result))
+        .catch(err => {
+          console.warn('[AegisHer] URL analysis fallback:', err);
+          const fallback = self.LocalAnalyzer.calculateUrlRiskScore(request.url);
+          sendResponse(fallback);
+        });
+    });
     return true; // Keep channel open for async response
   }
 
@@ -105,38 +111,45 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       return false;
     }
 
-    const targetWindowId = (sender.tab && sender.tab.windowId) ? sender.tab.windowId : null;
-    const targetUrl = (sender.tab && sender.tab.url) ? sender.tab.url : (url || 'Unknown URL');
-    const targetTitle = (sender.tab && sender.tab.title) ? sender.tab.title : (title || 'Page Capture');
-
-    chrome.tabs.captureVisibleTab(targetWindowId, { format: 'jpeg', quality: 60 }, async (dataUrl) => {
-      const lastError = chrome.runtime.lastError;
-      const screenshotData = lastError ? null : dataUrl;
-
-      try {
-        const result = await self.PrivacyEngine.handleThreatEvidence({
-          timestamp: new Date().toISOString(),
-          url: targetUrl,
-          title: targetTitle,
-          threatScore: score,
-          threatType: threatType || 'HIGH_RISK_THREAT',
-          threatCategory: threatType || 'HIGH_RISK_THREAT',
-          matches: Array.isArray(matches) ? matches : [],
-          snippet: snippet || '',
-          isHoneypot: Boolean(request.isHoneypot)
-        }, screenshotData);
-
-        // Broadcast realtime alert to extension views
-        chrome.runtime.sendMessage({
-          action: 'REALTIME_ALERT',
-          threat: result.evidence
-        }).catch(() => {});
-
-        sendResponse({ success: true, saved: result.saved, evidenceId: result.evidenceId });
-      } catch (err) {
-        console.error('[AegisHer] Failed to store threat evidence:', err);
-        sendResponse({ success: false, error: err.message });
+    chrome.storage.local.get({ aegis_shield_active: true }, (shieldRes) => {
+      if (shieldRes.aegis_shield_active === false) {
+        sendResponse({ success: false, reason: 'Shield protection is paused' });
+        return;
       }
+
+      const targetWindowId = (sender.tab && sender.tab.windowId) ? sender.tab.windowId : null;
+      const targetUrl = (sender.tab && sender.tab.url) ? sender.tab.url : (url || 'Unknown URL');
+      const targetTitle = (sender.tab && sender.tab.title) ? sender.tab.title : (title || 'Page Capture');
+
+      chrome.tabs.captureVisibleTab(targetWindowId, { format: 'jpeg', quality: 60 }, async (dataUrl) => {
+        const lastError = chrome.runtime.lastError;
+        const screenshotData = lastError ? null : dataUrl;
+
+        try {
+          const result = await self.PrivacyEngine.handleThreatEvidence({
+            timestamp: new Date().toISOString(),
+            url: targetUrl,
+            title: targetTitle,
+            threatScore: score,
+            threatType: threatType || 'HIGH_RISK_THREAT',
+            threatCategory: threatType || 'HIGH_RISK_THREAT',
+            matches: Array.isArray(matches) ? matches : [],
+            snippet: snippet || '',
+            isHoneypot: Boolean(request.isHoneypot)
+          }, screenshotData);
+
+          // Broadcast realtime alert to extension views
+          chrome.runtime.sendMessage({
+            action: 'REALTIME_ALERT',
+            threat: result.evidence
+          }).catch(() => {});
+
+          sendResponse({ success: true, saved: result.saved, evidenceId: result.evidenceId });
+        } catch (err) {
+          console.error('[AegisHer] Failed to store threat evidence:', err);
+          sendResponse({ success: false, error: err.message });
+        }
+      });
     });
 
     return true; // Async channel
@@ -226,7 +239,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   // Action: Honeypot Triggered Event
   if (request.action === 'HONEYPOT_TRIGGERED') {
-    chrome.storage.local.get({ aegis_honeypot_stats: { totalBaited: 0, decoyInput: 0, apiHook: 0, decoyLink: 0 } }, (res) => {
+    chrome.storage.local.get({ aegis_shield_active: true, aegis_honeypot_stats: { totalBaited: 0, decoyInput: 0, apiHook: 0, decoyLink: 0 } }, (res) => {
+      if (res.aegis_shield_active === false) {
+        sendResponse({ success: false, logged: false, reason: 'Shield protection is paused' });
+        return;
+      }
       const hpStats = res.aegis_honeypot_stats || { totalBaited: 0, decoyInput: 0, apiHook: 0, decoyLink: 0 };
       hpStats.totalBaited += 1;
       chrome.storage.local.set({ aegis_honeypot_stats: hpStats }, () => {

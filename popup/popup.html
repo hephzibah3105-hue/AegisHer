@@ -233,6 +233,11 @@
       font-size: 11px;
       color: #10b981;
       margin-top: 4px;
+      transition: color 0.2s ease;
+    }
+
+    .footer-status.paused {
+      color: #f59e0b;
     }
 
     .status-dot {
@@ -241,6 +246,12 @@
       border-radius: 50%;
       background-color: #10b981;
       box-shadow: 0 0 6px #10b981;
+      transition: background-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .footer-status.paused .status-dot {
+      background-color: #f59e0b;
+      box-shadow: 0 0 6px #f59e0b;
     }
   </style>
 </head>
@@ -285,7 +296,7 @@
       <span style="font-size: 18px;">🛡️</span>
       <div style="flex: 1;">
         <div style="font-size: 11px; font-weight: 700; color: #60a5fa;">Honeypot AI Engine (Experimental Beta)</div>
-        <div style="font-size: 10px; color: #cbd5e1; margin-top: 1.5px;">Passive Credential Protection &bull; Standby Forensic Mode</div>
+        <div id="popup-honeypot-status-text" style="font-size: 10px; color: #cbd5e1; margin-top: 1.5px;">Passive Credential Protection &bull; Standby Forensic Mode</div>
       </div>
     </div>
 
@@ -314,9 +325,9 @@
       </button>
     </div>
 
-    <div class="footer-status">
-      <span class="status-dot"></span>
-      <span>System Operational & Monitoring</span>
+    <div class="footer-status" id="popup-footer-status">
+      <span class="status-dot" id="popup-footer-dot"></span>
+      <span id="popup-footer-text">System Operational &amp; Monitoring</span>
     </div>
   </div>
 

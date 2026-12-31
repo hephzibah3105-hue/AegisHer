@@ -129,6 +129,59 @@ async function savePrivacySettingUpdate(partial) {
   }
 }
 
+let isGlobalShieldEnabled = true;
+
+function updateGlobalShieldUI(enabled) {
+  isGlobalShieldEnabled = enabled !== false;
+
+  const badge = document.getElementById('global-mesh-badge');
+  const text = document.getElementById('global-mesh-text');
+  if (badge && text) {
+    if (isGlobalShieldEnabled) {
+      badge.classList.remove('paused');
+      text.textContent = 'AI Mesh Protection Active';
+    } else {
+      badge.classList.add('paused');
+      text.textContent = 'AI Mesh Protection Paused';
+    }
+  }
+
+  // Sync Honeypot telemetry status cards with global shield state
+  const hpIds = ['status-decoy-input', 'status-api-hook', 'status-decoy-link'];
+  hpIds.forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (isGlobalShieldEnabled) {
+      el.textContent = '🟢 ACTIVE / SECURE';
+      el.style.color = '#10b981';
+    } else {
+      el.textContent = '🟠 PAUSED (SHIELD OFF)';
+      el.style.color = '#f59e0b';
+    }
+  });
+
+  updateLiveStatusReadout();
+}
+
+async function initGlobalShieldSync() {
+  const res = await new Promise(r => chrome.storage.local.get({ aegis_shield_active: true }, r));
+  updateGlobalShieldUI(res.aegis_shield_active !== false);
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    if (changes.aegis_shield_active !== undefined) {
+      updateGlobalShieldUI(changes.aegis_shield_active.newValue !== false);
+    }
+    if (changes.aegis_privacy_settings !== undefined) {
+      activePrivacySettings = changes.aegis_privacy_settings.newValue || activePrivacySettings;
+      updateLiveStatusReadout();
+    }
+    if (changes.aegis_honeypot_stats !== undefined) {
+      loadHoneypotStats();
+    }
+  });
+}
+
 function updateLiveStatusReadout() {
   const localEl = document.getElementById('status-readout-local');
   const modelEl = document.getElementById('status-readout-model');
@@ -137,9 +190,19 @@ function updateLiveStatusReadout() {
   const lastEl = document.getElementById('status-readout-last');
 
   if (localEl) {
-    localEl.textContent = activePrivacySettings.localActive ? 'ACTIVE (OFFLINE)' : 'DISABLED (BYPASS)';
-    localEl.style.color = activePrivacySettings.localActive ? '#10b981' : '#f87171';
-    localEl.style.borderColor = activePrivacySettings.localActive ? 'rgba(16, 185, 129, 0.4)' : 'rgba(239, 68, 68, 0.4)';
+    if (!isGlobalShieldEnabled) {
+      localEl.textContent = 'PAUSED (SHIELD OFF)';
+      localEl.style.color = '#f59e0b';
+      localEl.style.borderColor = 'rgba(245, 158, 11, 0.4)';
+    } else if (activePrivacySettings.localActive) {
+      localEl.textContent = 'ACTIVE (OFFLINE)';
+      localEl.style.color = '#10b981';
+      localEl.style.borderColor = 'rgba(16, 185, 129, 0.4)';
+    } else {
+      localEl.textContent = 'DISABLED (BYPASS)';
+      localEl.style.color = '#f87171';
+      localEl.style.borderColor = 'rgba(239, 68, 68, 0.4)';
+    }
   }
 
   if (modelEl) {
@@ -687,6 +750,7 @@ function loadHoneypotStats() {
 // ==============================================================================
 document.addEventListener('DOMContentLoaded', async () => {
   await initPrivacyCenter();
+  await initGlobalShieldSync();
 
   // Search button
   const searchBtn = document.getElementById('identity-search-btn');

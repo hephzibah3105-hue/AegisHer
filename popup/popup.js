@@ -100,6 +100,29 @@ document.addEventListener('DOMContentLoaded', async () => {
   // 1b. Listen for local storage modifications to dynamically update popup views in real-time
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local') {
+      if (changes.aegis_shield_active !== undefined) {
+        const isActive = changes.aegis_shield_active.newValue !== false;
+        if (shieldToggle) shieldToggle.checked = isActive;
+        updateStatusText(isActive);
+      }
+      if (changes.aegis_privacy_settings !== undefined) {
+        const privacyStatusEl = document.getElementById('popup-privacy-status-text');
+        if (privacyStatusEl) {
+          const p = changes.aegis_privacy_settings.newValue || {};
+          const isLocal = p.localActive !== false;
+          const isIntel = p.externalIntelActive === true;
+          if (!isLocal) {
+            privacyStatusEl.textContent = 'Local AI: OFF';
+            privacyStatusEl.style.color = '#ef4444';
+          } else if (isIntel) {
+            privacyStatusEl.textContent = 'Local + Intel ON';
+            privacyStatusEl.style.color = '#38bdf8';
+          } else {
+            privacyStatusEl.textContent = '100% Local (Private)';
+            privacyStatusEl.style.color = '#34d399';
+          }
+        }
+      }
       if (changes.aegis_vault !== undefined) {
         if (statVaulted) statVaulted.textContent = (changes.aegis_vault.newValue || []).length;
       } else if (changes.aegis_evidence_vault !== undefined) {
@@ -177,15 +200,42 @@ document.addEventListener('DOMContentLoaded', async () => {
 function updateStatusText(active) {
   const statusTitle = document.getElementById('shield-status-title');
   const statusSub = document.getElementById('shield-status-sub');
-  if (!statusTitle) return;
+  const footerStatus = document.getElementById('popup-footer-status');
+  const footerText = document.getElementById('popup-footer-text');
+  const honeypotText = document.getElementById('popup-honeypot-status-text');
+  const honeypotBanner = document.getElementById('honeypot-alert-banner');
 
-  if (active) {
-    statusTitle.textContent = 'Shield Protection: ON';
-    if (statusSub) statusSub.textContent = 'Real-time threat interception active';
-    statusTitle.style.color = '#f8fafc';
-  } else {
-    statusTitle.textContent = 'Shield Protection: OFF';
-    if (statusSub) statusSub.textContent = 'Protection paused by user';
-    statusTitle.style.color = '#ef4444';
+  if (statusTitle) {
+    if (active) {
+      statusTitle.textContent = 'Shield Protection: ON';
+      if (statusSub) statusSub.textContent = 'Real-time threat interception active';
+      statusTitle.style.color = '#f8fafc';
+    } else {
+      statusTitle.textContent = 'Shield Protection: OFF';
+      if (statusSub) statusSub.textContent = 'Protection paused by user';
+      statusTitle.style.color = '#ef4444';
+    }
+  }
+
+  if (footerStatus && footerText) {
+    if (active) {
+      footerStatus.classList.remove('paused');
+      footerText.textContent = 'System Operational & Monitoring';
+    } else {
+      footerStatus.classList.add('paused');
+      footerText.textContent = 'Protection Paused — Not Monitoring';
+    }
+  }
+
+  if (honeypotText && honeypotBanner) {
+    if (active) {
+      honeypotText.textContent = 'Passive Credential Protection \u2022 Standby Forensic Mode';
+      honeypotBanner.style.opacity = '1';
+      honeypotBanner.style.borderColor = 'rgba(59, 130, 246, 0.35)';
+    } else {
+      honeypotText.textContent = 'Paused \u2022 Global Shield Turned OFF';
+      honeypotBanner.style.opacity = '0.65';
+      honeypotBanner.style.borderColor = 'rgba(148, 163, 184, 0.25)';
+    }
   }
 }
