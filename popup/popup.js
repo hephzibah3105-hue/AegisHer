@@ -220,10 +220,11 @@ function updateStatusText(active) {
   if (footerStatus && footerText) {
     if (active) {
       footerStatus.classList.remove('paused');
+      footerStatus.style.display = 'flex';
       footerText.textContent = 'System Operational & Monitoring';
     } else {
       footerStatus.classList.add('paused');
-      footerText.textContent = 'Protection Paused — Not Monitoring';
+      footerStatus.style.display = 'none';
     }
   }
 

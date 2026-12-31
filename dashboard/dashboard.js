@@ -139,10 +139,11 @@ function updateGlobalShieldUI(enabled) {
   if (badge && text) {
     if (isGlobalShieldEnabled) {
       badge.classList.remove('paused');
+      badge.style.display = 'flex';
       text.textContent = 'AI Mesh Protection Active';
     } else {
       badge.classList.add('paused');
-      text.textContent = 'AI Mesh Protection Paused';
+      badge.style.display = 'none';
     }
   }
 
